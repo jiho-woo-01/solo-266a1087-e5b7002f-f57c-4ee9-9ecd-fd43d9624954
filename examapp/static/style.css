@@ -156,3 +156,7 @@ td.danger { color: var(--danger); font-weight: 600; }
   main { padding: 14px; }
   .topbar { gap: 12px; padding: 10px 14px; }
 }
+
+.disc-card { border-top: 1px dashed var(--line); padding-top: 10px; margin-top: 12px; }
+.disc-card h3 { margin: 0 0 8px; font-size: 15px; }
+.disc-card h3 .tag { margin-left: 6px; }

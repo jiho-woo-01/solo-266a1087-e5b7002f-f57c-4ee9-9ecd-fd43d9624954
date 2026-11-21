@@ -191,6 +191,8 @@ def _apply_mutation(conn, kind: str, payload: dict) -> int:
     try:
         if kind == "upload_answers":
             _do_upload_answers(conn, payload)
+        elif kind == "upload_rescan":
+            _do_upload_rescan(conn, payload)
         elif kind == "upload_form":
             _do_upload_form(conn, payload)
         elif kind == "correct_code":
@@ -220,8 +222,23 @@ def _apply_mutation(conn, kind: str, payload: dict) -> int:
 def _do_upload_answers(conn, payload):
     rows = engine.parse_answer_csv(payload["csv"].encode("utf-8"))
     conn.execute("DELETE FROM answer_rows")
+    # The rescan file is tied to the first scan's card/question cells; a new
+    # first scan invalidates it wholesale.
+    conn.execute("DELETE FROM rescan_rows")
     conn.executemany(
         "INSERT INTO answer_rows(card_no, q_no, letter, scanned_code) "
+        "VALUES (?, ?, ?, ?)",
+        [(r["card_no"], r["q_no"], r["letter"], r["scanned_code"]) for r in rows],
+    )
+
+
+def _do_upload_rescan(conn, payload):
+    """Replace the whole rescan file; unlisted cells keep the first scan."""
+    first = engine.load_first_scan(conn)
+    rows = engine.parse_rescan_csv(payload["csv"].encode("utf-8"), first)
+    conn.execute("DELETE FROM rescan_rows")
+    conn.executemany(
+        "INSERT INTO rescan_rows(card_no, q_no, letter, scanned_code) "
         "VALUES (?, ?, ?, ?)",
         [(r["card_no"], r["q_no"], r["letter"], r["scanned_code"]) for r in rows],
     )
@@ -361,6 +378,32 @@ def read_run(conn, run_id: int) -> dict | None:
         )
     ]
 
+    explanations: dict[str, list[dict]] = {}
+    for r in conn.execute(
+        "SELECT card_no, seq, form_names, usable, detail FROM run_card_explanations "
+        "WHERE run_id = ? ORDER BY card_no, seq",
+        (run_id,),
+    ):
+        explanations.setdefault(r["card_no"], []).append(dict(r))
+
+    discrepancies: dict[str, list[dict]] = {}
+    for r in conn.execute(
+        "SELECT * FROM run_card_discrepancies WHERE run_id = ? "
+        "ORDER BY card_no, q_no",
+        (run_id,),
+    ):
+        row = dict(r)
+        row["explanation"] = json.loads(row["explanation"] or "[]")
+        row["first_usable"] = bool(row["first_usable"])
+        row["second_usable"] = bool(row["second_usable"])
+        discrepancies.setdefault(r["card_no"], []).append(row)
+    discrepancies = {
+        card_no: sorted(rows, key=lambda x: engine._natural_key(x["q_no"]))
+        for card_no, rows in sorted(
+            discrepancies.items(), key=lambda kv: engine._natural_key(kv[0])
+        )
+    }
+
     return {
         "id": run["id"],
         "created_at": run["created_at"],
@@ -369,6 +412,8 @@ def read_run(conn, run_id: int) -> dict | None:
         "cards": cards,
         "flagged": flagged,
         "unmatched": unmatched,
+        "explanations": explanations,
+        "discrepancies": discrepancies,
         "all_options": sorted(
             {o for s in stats.values() for o in s["options"]},
             key=engine._natural_key,
@@ -442,8 +487,10 @@ def register_routes(app: Flask):
         card_count = conn.execute(
             "SELECT COUNT(DISTINCT card_no) AS n FROM answer_rows"
         ).fetchone()["n"]
+        rescan_rows = conn.execute("SELECT COUNT(*) AS n FROM rescan_rows").fetchone()["n"]
         return render_template(
             "index.html", run=view, runs=runs, forms=forms, card_count=card_count,
+            rescan_rows=rescan_rows,
             job=job_view(latest_job(conn)), recomputing=is_recomputing(conn),
             error=request.args.get("error"), message=request.args.get("message"),
         )
@@ -497,6 +544,23 @@ def register_routes(app: Flask):
             "upload_answers", {"csv": engine.decode_csv(raw)}
         )
         return _back(None, f"已受理 {len(rows)} 行答题数据，正在重算")
+
+    @app.post("/rescan")
+    def upload_rescan():
+        file = request.files.get("file")
+        if file is None or not file.filename:
+            return _back("请选择复扫 CSV 文件")
+        raw = file.read()
+        conn = get_db()
+        first = engine.load_first_scan(conn)
+        if not first:
+            return _back("还没有首扫答题数据，请先导入答题 CSV")
+        try:
+            rows = engine.parse_rescan_csv(raw, first)
+        except engine.ValidationError as exc:
+            return _back(str(exc))
+        app.worker.submit("upload_rescan", {"csv": engine.decode_csv(raw)})
+        return _back(None, f"已受理 {len(rows)} 行复扫数据，正在重算")
 
     @app.post("/forms")
     def upload_form():

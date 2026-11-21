@@ -19,6 +19,21 @@
   </div>
 
   <div class="card">
+    <h2>导入复扫 CSV</h2>
+    <p class="muted">沿用答题表格式：<code>卡号, 题号, 涂选字母, 实扫题码</code>。只接受首扫已有的卡号与题号组合；
+      整份替换概念上的复扫表，未列出的题格只用首扫读数。换交首扫会清空复扫表。</p>
+    <form method="post" action="{{ url_for('upload_rescan') }}" enctype="multipart/form-data">
+      <input type="file" name="file" accept=".csv,text/csv" required>
+      <button type="submit">提交复扫并重算</button>
+    </form>
+    <p class="muted small">
+      复扫题格：{{ rescan_rows }}。
+      {% if rescan_rows %}两次读数不同的题格按卡号列在下方“复扫读数差异”。{% endif %}
+    </p>
+  </div>
+</section>
+
+  <div class="card">
     <h2>补交卷式 CSV</h2>
     <p class="muted">列：<code>题号, 选项字母, 标准题码, 标准选项</code>。同一标准题码在一份卷式中只出现一次；同名卷式会被整份替换。</p>
     <form method="post" action="{{ url_for('upload_form') }}" enctype="multipart/form-data">
@@ -65,6 +80,8 @@
   </div>
   {% include "_stats_table.html" %}
 </section>
+
+{% include "_rescan_table.html" %}
 
 {% if run.unmatched %}
 <section class="card">

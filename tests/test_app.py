@@ -531,3 +531,281 @@ def test_queued_job_replayed_after_restart(app):
         time.sleep(0.05)
     assert result is not None
     assert result["stats"]["Q1"]["counted"] == 1
+
+
+# --------------------------------------------------------------------------
+# Rescan (second reading) support
+# --------------------------------------------------------------------------
+
+RESCAN_HEADER = ANSWER_HEADER
+
+
+def rescan_csv(rows):
+    return RESCAN_HEADER + "".join(
+        f"{card},{q},{letter},{code}\n" for card, q, letter, code in rows
+    )
+
+
+def run_has_discrepancy(run, card_no):
+    return run["discrepancies"].get(card_no, [])
+
+
+def test_rescan_rejects_unknown_card_or_question(client, app):
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    before = current_run(app)
+
+    resp = upload(client, "/rescan", rescan_csv([
+        ("C1", "1", "B", "Q1"), ("C9", "1", "A", "Q1"),
+    ]))
+    assert "复扫表包含首扫没有的题格" in resp.get_data(as_text=True)
+    resp = upload(client, "/rescan", rescan_csv([("C1", "3", "A", "Q1")]))
+    assert "复扫表包含首扫没有的题格" in resp.get_data(as_text=True)
+    assert current_run(app)["id"] == before["id"]
+
+
+def test_rescan_shows_discrepancy_and_usable_readings(client, app):
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    # Letter C is not printed by the form, so only the rescan B is usable.
+    upload(client, "/rescan", rescan_csv([
+        ("C1", "1", "C", "Q1"),
+    ]))
+    run = current_run(app)
+    assert run["unmatched"] == []
+    rows = run_has_discrepancy(run, "C1")
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["q_no"] == "1"
+    assert (row["first_letter"], row["first_code"]) == ("A", "Q1")
+    assert (row["second_letter"], row["second_code"]) == ("C", "Q1")
+    assert row["first_usable"] is True
+    assert row["second_usable"] is False
+    # First scan (A) still resolves the cell, so counts are unaffected.
+    stats = stats_of(run)
+    assert stats["Q1"]["options"]["A"] == 1
+    assert stats["Q1"]["flagged"] == 0
+    page = client.get("/").get_data(as_text=True)
+    assert "复扫读数差异" in page
+    assert "C1" in page
+
+
+def test_first_scan_unusable_rescan_repairs_cell(client, app):
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "C", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    # The first scan cannot fit any form, so C1 is listed separately.
+    run = current_run(app)
+    assert [u["card_no"] for u in run["unmatched"]] == ["C1"]
+
+    upload(client, "/rescan", rescan_csv([("C1", "1", "A", "Q1")]))
+    run = current_run(app)
+    assert run["unmatched"] == []
+    assert stats_of(run)["Q1"]["options"]["A"] == 1
+
+
+def test_differing_readings_agreeing_across_forms_are_counted(client, app):
+    # Letter A exists only on A卷, letter C only on B卷; both normalize to A.
+    form_b = form_csv([
+        ("1", "B", "Q1", "B"), ("1", "C", "Q1", "A"),
+        ("2", "A", "Q2", "A"), ("2", "B", "Q2", "B"),
+    ])
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/forms", form_b, name="B卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([("C1", "1", "C", "Q1")]))
+    run = current_run(app)
+    row = run_has_discrepancy(run, "C1")[0]
+    assert row["first_usable"] and row["second_usable"]
+    assert stats_of(run)["Q1"]["options"]["A"] == 1
+    assert stats_of(run)["Q1"]["flagged"] == 0
+
+
+def test_differing_readings_disagreeing_across_forms_are_flagged(client, app):
+    form_b = form_csv([
+        ("1", "B", "Q1", "A"), ("1", "C", "Q1", "B"),
+        ("2", "A", "Q2", "A"), ("2", "B", "Q2", "B"),
+    ])
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/forms", form_b, name="B卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([("C1", "1", "C", "Q1")]))
+    run = current_run(app)
+    assert stats_of(run)["Q1"]["flagged"] == 1
+    assert stats_of(run)["Q1"]["counted"] == 0
+    assert any(f["card_no"] == "C1" and f["std_code"] == "Q1"
+               for f in run["flagged"])
+    # Q2 is untouched by the discrepancy and still counts from the first scan.
+    assert stats_of(run)["Q2"]["counted"] == 1
+
+
+def test_discrepancy_on_question_absent_from_every_form_is_listed_but_skipped(
+        client, app):
+    form_c = form_csv([
+        ("1", "A", "Q1", "A"), ("1", "B", "Q1", "B"),
+        ("2", "A", "Q2", "A"), ("2", "B", "Q2", "B"),
+        ("3", "A", "Q3", "A"), ("3", "B", "Q3", "B"),
+    ])
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/forms", form_c, name="C卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([("C1", "1", "B", "Q1")]))
+    run = current_run(app)
+    assert run_has_discrepancy(run, "C1")
+    # Q3 is printed by C卷, but C卷 is not a whole-card explanation for C1.
+    # It must not be counted, blanked or flagged by this card.
+    assert stats_of(run)["Q3"] == {"counted": 0, "blank": 0, "flagged": 0,
+                                   "options": {"A": 0, "B": 0}}
+
+
+def test_card_without_compatible_explanation_listed_separately(client, app):
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+        ("C2", "1", "A", "Q9"), ("C2", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([
+        ("C2", "1", "A", "Q9"), ("C2", "2", "Z", "Q2"),
+    ]))
+    run = current_run(app)
+    assert [u["card_no"] for u in run["unmatched"]] == ["C2"]
+    assert "无可相容整卡解释" in run["unmatched"][0]["detail"]
+    row = run_has_discrepancy(run, "C2")[0]
+    assert row["first_usable"] is False and row["second_usable"] is False
+    page = client.get("/").get_data(as_text=True)
+    assert "无相容整卡解释" in page
+
+
+def test_unlisted_cells_use_first_scan_and_rescan_replaces_wholesale(
+        client, app):
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([("C1", "1", "C", "Q1")]))
+    assert run_has_discrepancy(current_run(app), "C1")
+
+    # Second rescan file replaces the first: q1 is no longer listed, so it
+    # falls back to the first scan and the old C reading disappears.
+    upload(client, "/rescan", rescan_csv([("C1", "2", "A", "Q2")]))
+    run = current_run(app)
+    rows = run_has_discrepancy(run, "C1")
+    assert [r["q_no"] for r in rows] == ["2"]
+    assert stats_of(run)["Q1"]["options"]["A"] == 1
+
+
+def test_new_first_scan_clears_rescan_table(client, app):
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([("C1", "1", "C", "Q1")]))
+    assert run_has_discrepancy(current_run(app), "C1")
+
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    run = current_run(app)
+    assert run["discrepancies"] == {}
+    assert stats_of(run)["Q1"]["options"]["A"] == 1
+
+
+def test_new_form_and_code_correction_rejudge_with_rescan(client, app):
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "C", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([("C1", "1", "A", "Q1")]))
+    assert stats_of(current_run(app))["Q1"]["options"]["A"] == 1
+
+    with app.app_context():
+        conn = db.connect(app.config["DB_PATH"])
+        form_id = conn.execute("SELECT id FROM forms").fetchone()["id"]
+        conn.close()
+    # Remap q1 so neither the first scan C nor the rescan A fits the form.
+    client.post("/forms/correct", data={
+        "form_id": str(form_id), "q_no": "1", "new_code": "Q1X",
+    }, follow_redirects=True)
+    run = current_run(app)
+    assert [u["card_no"] for u in run["unmatched"]] == ["C1"]
+    row = run_has_discrepancy(run, "C1")[0]
+    assert row["first_usable"] is False and row["second_usable"] is False
+
+
+def test_thirty_questions_with_two_readings_recompute_quickly(client, app):
+    n = 30
+    rows = []
+    for q in range(1, n + 1):
+        rows.append((str(q), "A", f"Q{q}", "A"))
+        rows.append((str(q), "B", f"Q{q}", "B"))
+    upload(client, "/forms", form_csv(rows), name="大卷")
+    answers = [(f"C1", str(q), "A", f"Q{q}") for q in range(1, n + 1)]
+    upload(client, "/answers", answer_csv(answers))
+    # Rescan differs only in the scanned code, so both readings stay valid and
+    # normalize to the same option on every one of the 30 questions.
+    upload(client, "/rescan", rescan_csv(
+        [("C1", str(q), "A", "") for q in range(1, n + 1)]
+    ))
+    run = current_run(app)
+    assert len(run_has_discrepancy(run, "C1")) == n
+    stats = stats_of(run)
+    assert all(stats[f"Q{q}"]["counted"] == 1 for q in range(1, n + 1))
+    assert all(stats[f"Q{q}"]["flagged"] == 0 for q in range(1, n + 1))
+
+
+def test_failed_rescan_keeps_previous_state(app):
+    client = app.test_client()
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([("C1", "1", "C", "Q1")]))
+    before = current_run(app)
+
+    from examapp import app as app_module
+    original = app_module._do_upload_rescan
+
+    def boom(conn, payload):
+        original(conn, payload)
+        raise RuntimeError("disk full")
+
+    app_module._do_upload_rescan = boom
+    try:
+        resp = upload(client, "/rescan", rescan_csv([("C1", "2", "A", "Q2")]))
+        assert "失败" in resp.get_data(as_text=True)
+    finally:
+        app_module._do_upload_rescan = original
+
+    after = current_run(app)
+    assert after["id"] == before["id"]
+    assert [r["q_no"] for r in run_has_discrepancy(after, "C1")] == ["1"]
+
+
+def test_review_still_overrides_rescan_flag(client, app):
+    form_b = form_csv([
+        ("1", "B", "Q1", "A"), ("1", "C", "Q1", "B"),
+        ("2", "A", "Q2", "A"), ("2", "B", "Q2", "B"),
+    ])
+    upload(client, "/forms", A_FORM, name="A卷")
+    upload(client, "/forms", form_b, name="B卷")
+    upload(client, "/answers", answer_csv([
+        ("C1", "1", "A", "Q1"), ("C1", "2", "B", "Q2"),
+    ]))
+    upload(client, "/rescan", rescan_csv([("C1", "1", "C", "Q1")]))
+    assert stats_of(current_run(app))["Q1"]["flagged"] == 1
+    client.post("/review", data={
+        "card_no": "C1", "std_code": "Q1", "resolution": "blank", "note": "",
+    }, follow_redirects=True)
+    stats = stats_of(current_run(app))["Q1"]
+    assert stats["blank"] == 1 and stats["flagged"] == 0

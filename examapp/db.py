@@ -39,6 +39,19 @@ CREATE TABLE IF NOT EXISTS answer_rows (
 );
 CREATE INDEX IF NOT EXISTS idx_answer_rows_card ON answer_rows(card_no);
 
+-- Second scan of a card.  Only (card_no, q_no) pairs that exist in the first
+-- scan may appear here; deleting/replacing the first scan clears these rows.
+CREATE TABLE IF NOT EXISTS rescan_rows (
+    card_no      TEXT NOT NULL,
+    q_no         TEXT NOT NULL,
+    letter       TEXT NOT NULL DEFAULT '',
+    scanned_code TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (card_no, q_no),
+    FOREIGN KEY (card_no, q_no) REFERENCES answer_rows(card_no, q_no)
+        ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_rescan_rows_card ON rescan_rows(card_no);
+
 CREATE TABLE IF NOT EXISTS review_decisions (
     card_no    TEXT NOT NULL,
     std_code   TEXT NOT NULL,
@@ -82,6 +95,38 @@ CREATE TABLE IF NOT EXISTS run_card_results (
 );
 CREATE INDEX IF NOT EXISTS idx_run_card_results_status
     ON run_card_results(run_id, status);
+
+-- Per-card, per-printed-question discrepancy between the two scans (only
+-- pairs whose readings actually differ).  explanation = indexes into
+-- run_card_explanations (JSON list of ints).
+CREATE TABLE IF NOT EXISTS run_card_discrepancies (
+    run_id      INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    card_no     TEXT NOT NULL,
+    q_no        TEXT NOT NULL,
+    std_code    TEXT NOT NULL DEFAULT '',
+    first_letter TEXT NOT NULL DEFAULT '',
+    first_code  TEXT NOT NULL DEFAULT '',
+    second_letter TEXT NOT NULL DEFAULT '',
+    second_code TEXT NOT NULL DEFAULT '',
+    first_usable INTEGER NOT NULL DEFAULT 0,
+    second_usable INTEGER NOT NULL DEFAULT 0,
+    explanation TEXT NOT NULL DEFAULT '[]',
+    detail      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (run_id, card_no, q_no)
+);
+
+-- Whole-card interpretations (sets of compatible forms) for cards with a
+-- discrepancy; usable = 1 when every differing question has one unified
+-- answer across that interpretation, so the cell can be counted.
+CREATE TABLE IF NOT EXISTS run_card_explanations (
+    run_id      INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    card_no     TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    form_names  TEXT NOT NULL DEFAULT '',
+    usable      INTEGER NOT NULL DEFAULT 0,
+    detail      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (run_id, card_no, seq)
+);
 
 CREATE TABLE IF NOT EXISTS run_unmatched (
     run_id  INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,

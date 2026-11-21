@@ -1,0 +1,53 @@
+{% if run.summary.get('cards_with_discrepancy') %}
+<section class="card">
+  <h2 id="rescan-heading">复扫读数差异 <span class="badge">{{ run.summary.get('cards_with_discrepancy', 0) }} 卡 / {{ run.summary.get('discrepancy_cells', 0) }} 格</span>
+    <span class="muted small">快照 #{{ run.id }}</span></h2>
+  <p class="muted">
+    “首扫可用 / 复扫可用”表示该读数能否用于至少一种整卡解释。“各整卡解释下取值”列出每种解释
+    归一后的标准作答；标为“读数分歧”或“两次读数都不符”的解释无法据此计分。只有每种解释都能
+    唯一确定同一选项时该题才自动计入，否则列为本页“待核题格”。
+  </p>
+  {% for card_no, cells in run.discrepancies.items() %}
+    <div class="disc-card">
+      <h3>卡号 {{ card_no }}
+        <span class="muted small">
+          {% for e in run.explanations.get(card_no, []) %}
+            {% if e.usable %}<span class="tag ok">可解释：{{ e.form_names }}</span>
+            {% else %}<span class="tag danger" title="{{ e.detail }}">矛盾：{{ e.form_names }}</span>{% endif %}
+          {% else %}
+            <span class="tag danger">无相容整卡解释（整卡单列）</span>
+          {% endfor %}
+        </span>
+      </h3>
+      <div class="table-wrap">
+      <table class="compact">
+        <thead>
+          <tr>
+            <th>印刷题号</th>
+            <th>标准题码</th>
+            <th>首扫读数</th>
+            <th>首扫可用</th>
+            <th>复扫读数</th>
+            <th>复扫可用</th>
+            <th>各整卡解释下取值</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for d in cells %}
+          <tr>
+            <td class="code">{{ d.q_no }}</td>
+            <td class="code">{{ d.std_code or '—' }}</td>
+            <td>{% if d.first_letter or d.first_code %}涂 {{ d.first_letter or '空' }} / 码 {{ d.first_code or '空' }}{% else %}漏扫{% endif %}</td>
+            <td>{% if d.first_usable %}<span class="tag ok">可用</span>{% else %}<span class="tag">不可用</span>{% endif %}</td>
+            <td>{% if d.second_letter or d.second_code %}涂 {{ d.second_letter or '空' }} / 码 {{ d.second_code or '空' }}{% else %}漏扫{% endif %}</td>
+            <td>{% if d.second_usable %}<span class="tag ok">可用</span>{% else %}<span class="tag">不可用</span>{% endif %}</td>
+            <td class="muted">{{ d.detail }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+  {% endfor %}
+</section>
+{% endif %}
